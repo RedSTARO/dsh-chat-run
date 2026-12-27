@@ -1,0 +1,38 @@
+{
+  "meta": {
+    "title": "Run commands from chat",
+    "description": "Click Run on a shell code block or select a command and click Run. Check the command and directory, then choose Confirm and run to see output in a new terminal for this session. Commands run with the terminal user's permissions, outside the agent sandbox."
+  },
+  "ui": {
+    "run": "Run",
+    "review": "Run code block in a new terminal",
+    "selection": "Run selection in a new terminal",
+    "title": "Run in a new terminal",
+    "directory": "Directory",
+    "shell": "Shell",
+    "command": "Command (editable)",
+    "preview": "Command preview",
+    "continued": "Cannot safely extract a continued command from a $ prompt. Select the entire command without prompts or output.",
+    "prompts": "Commands from $ prompt lines only (editable)",
+    "warning": "This runs with the terminal user's permissions, outside the agent sandbox. Only run commands you trust.",
+    "remember": "DSH will remember this shell.",
+    "confirm": "Confirm and run",
+    "cancel": "Cancel",
+    "close": "Close",
+    "refresh": "Check again",
+    "loading": "Checking directory and shell…",
+    "starting": "Opening terminal…",
+    "empty": "Enter a command.",
+    "control": "Remove control or invisible formatting characters before running.",
+    "tooLong": "Command too long. Shorten it or use a script file.",
+    "oneLine": "PowerShell and CMD support single lines only. Remove line breaks and tabs.",
+    "noShell": "No compatible shell found. Check available shells in the sidebar.",
+    "denied": "You cannot create or write to a terminal in this session.",
+    "failed": "Could not open the terminal.",
+    "timeout": "Terminal timed out. Nothing was sent. Check the connection and try again.",
+    "changed": "Session, terminal or directory changed. Nothing was sent. Review again.",
+    "limit": "Terminal limit reached. Close unused terminal tabs first.",
+    "unavailable": "Cannot write to the new terminal. Nothing was sent. Check the sidebar.",
+    "checkTerminal": "Could not verify delivery. Check the sidebar terminal before running again."
+  }
+}

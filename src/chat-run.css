@@ -1,0 +1,149 @@
+/* Keep the stock Chat toolbar, code, wrap toggle and clipboard control intact.
+   Reserve the trailing end of its semantic banner for a sibling sticky action. */
+.dcr-fence {
+  --dcr-action-width: 64px;
+  position: relative;
+  display: flow-root;
+  isolation: isolate;
+  container-type: inline-size;
+}
+.dcr-fence [data-code-block-banner] {
+  padding-inline-end: calc(var(--dcr-action-width) + 20px);
+}
+.dcr-toolbar {
+  position: sticky;
+  top: 0;
+  z-index: 7;
+  height: 42px;
+  margin-bottom: -42px;
+  padding-inline-end: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  pointer-events: none;
+  user-select: none;
+}
+.dcr-toolbar .dcr-action, .dcr-selection, .dcr-dialog button {
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: auto;
+  gap: 5px;
+  margin: 0;
+  border: 0;
+  background: transparent;
+  padding: 5px 10px;
+  font: inherit;
+  font-size: 13px;
+  line-height: 20px;
+  white-space: nowrap;
+  color: var(--dsw-alias-label-primary);
+  cursor: pointer;
+}
+.dcr-toolbar .dcr-action {
+  width: var(--dcr-action-width);
+  padding-inline: 4px;
+  border-radius: 8px;
+  font-weight: 500;
+  background: color-mix(in srgb, var(--dsw-alias-brand-primary) 10%, transparent);
+}
+.dcr-action svg, .dcr-selection svg { color: var(--dsw-alias-brand-primary); }
+.dcr-selection { border-radius: 0; border-inline-start: 1px solid var(--dsw-alias-border-l1); }
+@container (width < 220px) {
+  .dcr-toolbar .dcr-action, .dcr-fence [data-code-block-banner] { --dcr-action-width: 34px; }
+  .dcr-toolbar .dcr-action span { display: none; }
+}
+.dcr-dialog {
+  box-sizing: border-box;
+  position: fixed;
+  pointer-events: auto;
+  inset: 0;
+  margin: auto;
+  padding: 0;
+  max-width: none;
+  width: min(540px, 100vw - 32px);
+  max-height: calc(100dvh - 48px);
+  border-radius: 20px;
+  border: 1px solid var(--dsw-alias-border-l1);
+  background: var(--dsw-alias-bg-layer-2);
+  color: var(--dsw-alias-label-primary);
+  box-shadow: 0 12px 48px var(--dsw-alias-border-l2);
+  font: inherit;
+  font-size: 14px;
+  line-height: 1.5;
+  overscroll-behavior: contain;
+}
+.dcr-dialog::backdrop {
+  pointer-events: auto;
+  background: var(--dsw-alias-bg-mask-1);
+  backdrop-filter: blur(3px);
+}
+.dcr-panel {
+  box-sizing: border-box;
+  max-height: calc(100dvh - 52px);
+  padding: 18px 22px 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.dcr-panel header, .dcr-panel footer { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.dcr-panel header { justify-content: space-between; }
+.dcr-panel footer { justify-content: flex-end; }
+.dcr-panel h2 { margin: 0; font-size: 16px; font-weight: 600; }
+.dcr-body { min-height: 0; overflow: auto; overscroll-behavior: contain; overflow-wrap: anywhere; }
+.dcr-body dl {
+  margin: 0 0 12px;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 4px 12px;
+  align-items: baseline;
+  font-size: 13px;
+}
+.dcr-body dt, .dcr-body p { color: var(--dsw-alias-label-secondary); }
+.dcr-body dd { margin: 0; white-space: pre-wrap; font-family: ui-monospace, monospace; }
+.dcr-body textarea {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 70px;
+  max-height: 40dvh;
+  margin: 6px 0 0;
+  padding: 10px 12px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 10px;
+  background: var(--dsw-alias-bg-base);
+  font: 14px/1.55 ui-monospace, monospace;
+  color: inherit;
+  tab-size: 4;
+  resize: vertical;
+  overflow-wrap: anywhere;
+}
+.dcr-body p { margin: 10px 0 0; font-size: 13px; }
+.dcr-error, .dcr-progress { margin: 0; font-size: 13px; flex: none; }
+.dcr-error { color: var(--dsw-alias-state-error-primary); overflow-wrap: anywhere; max-height: 20dvh; overflow: auto; }
+.dcr-progress progress { display: block; width: 100%; height: 6px; accent-color: var(--dsw-alias-brand-primary); }
+.dcr-dialog button { border-radius: 10px; min-height: 36px; padding: 6px 14px; font-size: 14px; }
+.dcr-dialog .dcr-close { padding: 0; width: 32px; min-height: 32px; }
+.dcr-dialog footer button { background: var(--dsw-alias-bg-base); }
+.dcr-dialog footer .dcr-confirm { background: var(--dsw-alias-label-primary); color: var(--dsw-alias-bg-base); }
+.dcr-dialog button:disabled { opacity: .5; cursor: not-allowed; }
+.dcr-action:focus-visible, .dcr-dialog :is(button,textarea):focus-visible, .dcr-selection:focus-visible {
+  outline: 2px solid var(--dsw-alias-brand-primary);
+  outline-offset: -2px;
+}
+@media (hover: hover) {
+  .dcr-toolbar .dcr-action:hover, .dcr-selection:hover, .dcr-dialog button:enabled:not(.dcr-confirm):hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
+  .dcr-dialog .dcr-confirm:enabled:hover { opacity: .88; }
+}
+@media (pointer: coarse) {
+  .dcr-toolbar .dcr-action { min-height: 40px; }
+  .dcr-selection, .dcr-dialog button { min-height: 44px; }
+  .dcr-dialog .dcr-close { width: 44px; min-height: 44px; }
+  .dcr-body textarea { font-size: 16px; }
+}
+@media (max-width: 440px), (max-height: 440px) {
+  .dcr-panel { padding: 12px 14px 16px; gap: 10px; }
+}
