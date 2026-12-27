@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { chooseShell, discover, languages, RunError, runInTerminal, snippet, terminalInput } from '../src/runner.js';
+import { chooseShell, createLauncher, discover, languages, RunError, runInTerminal, snippet, terminalInput } from '../src/runner.js';
 
 const shell = { path: '/bin/bash', name: 'bash' };
 const environment = { cwd: '/project', maxInputBytes: 65536 };
@@ -12,7 +12,14 @@ test('only settled shell fences are eligible; preserve code and normalize CRLF',
     assert.ok(languages.includes(lang));
     assert.equal(snippet(lang, 'pwd', true), null);
     assert.equal(snippet(lang, ' \r\n'), null);
+    assert.equal(snippet(lang, 'echo hello').text, 'echo hello');
+  }
+  for (const lang of ['bash', 'shell', 'sh', 'zsh']) {
     assert.equal(snippet(lang, '  pwd\r\n  echo "hello world"').text, '  pwd\n  echo "hello world"');
+  }
+  for (const lang of ['pwsh', 'powershell', 'cmd', 'ps1', 'bat', 'batch']) {
+    assert.equal(snippet(lang, 'echo hi\r\necho again'), null);
+    assert.equal(snippet(lang, 'echo\tfoo'), null);
   }
   for (const lang of ['html', 'python', 'text', 'diff', 'json', 'action-card', 'constructor']) {
     assert.equal(snippet(lang, 'pwd'), null);
@@ -80,7 +87,7 @@ test('discovery reads only shell profiles and cwd in the requested session', asy
       return { shells: [shell], selectedShell: shell.path };
     } },
   };
-  assert.deepEqual(await discover(ctx, 'S', 'bash', signal), { ...target, changesShell: false });
+  assert.deepEqual(await discover(ctx, 'S', 'bash', signal), target);
   await assert.rejects(discover(ctx, 'S', 'cmd', signal), errorKey('noShell'));
   ctx.remote.terminal.environment = () => ({ ok: false, error: new Error('refused') });
   await assert.rejects(discover(ctx, 'S', 'bash', signal), /refused/);
@@ -117,7 +124,7 @@ function fixture() {
     return view;
   } };
   return {
-    listeners, writes, view, controller, sidebarRight, info, old,
+    listeners, writes, view, controller, sidebarRight, webTerminals, info, old,
     start: () => runInTerminal({ sidebarRight, webTerminals }, 'S', target, 'pwd', controller.signal),
     publish(update = {}) {
       Object.assign(state, { phase: 'connected', writable: true }, update);
@@ -138,7 +145,7 @@ test('writes once only after the new session tab connects, then unsubscribes', a
   assert.deepEqual(f.writes, [['pwd\r', true]]);
 });
 
-test('never use an existing tab or start in an unrelated session', async () => {
+test('never use an unverified tab or start in an unrelated session', async () => {
   const f = fixture();
   f.sidebarRight.openTabIn = () => {};
   await assert.rejects(f.start(), errorKey('unavailable'));
@@ -180,4 +187,92 @@ test('considers read-only or lost input a failure, never retries', async () => {
   await assert.rejects(uncertain, errorKey('checkTerminal'));
   other.publish();
   assert.equal(other.writes.length, 1);
+});
+
+function withExisting() {
+  const f = fixture();
+  const previousWrites = [];
+  const info = { ...f.info, id: 'existing-pty' };
+  const state = { phase: 'connected', writable: true, environment, info };
+  const oldView = { id: info.id, state: { getSnapshot: () => state }, write: (...args) => previousWrites.push(args) };
+  const newView = f.webTerminals.view;
+  f.webTerminals.boundTerminal = (session, key) => session === 'S' && key === 'existing' ? oldView.id : undefined;
+  f.webTerminals.view = (...args) => {
+    if (args[1] !== 'old') return newView(...args);
+    assert.deepEqual(args, ['S', 'old', 'existing', 'existing-pty']);
+    return oldView;
+  };
+  f.publish();
+  return { ...f, oldView, previousWrites, oldState: state,
+    run: probe => runInTerminal(f, 'S', target, 'pwd', f.controller.signal, probe) };
+}
+
+test('an idle selected shell receives the command directly, reopening the collapsed sidebar', async () => {
+  const f = withExisting();
+  let expanded = false;
+  f.sidebarRight.isExpanded = () => expanded;
+  f.sidebarRight.toggleExpanded = () => { expanded = !expanded; };
+  await f.run(async (sessionId, id) => {
+    assert.equal(sessionId, 'S'); assert.equal(id, 'existing-pty');
+    return true;
+  });
+  assert.ok(expanded);
+  assert.equal(f.sidebarRight.active(), f.old);
+  assert.deepEqual(f.previousWrites, [['pwd\r', true]]);
+  assert.deepEqual(f.writes, []);
+});
+
+test('busy, incompatible, agent-controlled, stale, or read-only terminals get no input', async () => {
+  for (const change of [
+    () => false,
+    f => { f.oldState.writable = false; },
+    f => { f.oldState.info.control = 'agent'; },
+    f => { f.oldState.info.origin = 'agent'; },
+    f => { f.oldState.info.shell = { path: '/bin/zsh' }; },
+    f => { f.oldState.info.cwd = '/elsewhere'; },
+    f => { f.oldState.phase = 'disconnected'; },
+  ]) {
+    const f = withExisting();
+    const idle = change(f) !== false;
+    await f.run(async () => idle);
+    assert.deepEqual(f.previousWrites, []);
+    assert.deepEqual(f.writes, [['pwd\r', true]]);
+  }
+  const f = withExisting();
+  await f.run(async () => {
+    f.oldView.state.getSnapshot = () => ({ ...f.oldState });
+    return true;
+  });
+  assert.deepEqual(f.previousWrites, []);
+  assert.deepEqual(f.writes, [['pwd\r', true]]);
+});
+
+test('one trusted click performs discovery and submission, no replay on double click or teardown', async () => {
+  const f = fixture();
+  const subscriptions = new Set();
+  f.sidebarRight.mounted.subscribe = cb => { subscriptions.add(cb); return () => subscriptions.delete(cb); };
+  let dispose;
+  const launch = createLauncher({
+    effect: setup => { dispose = setup(); },
+    sidebarRight: f.sidebarRight,
+    remote: { terminal: { environment: () => ({ ok: true, value: environment }) } },
+    webTerminals: { ...f.webTerminals, launchShells: () => ({ shells: [shell] }) },
+  });
+  const click = { isTrusted: true, detail: 1 };
+  const command = snippet('bash', 'echo hello');
+  assert.equal(await launch({ isTrusted: false }, 'S', command), false);
+  assert.equal(await launch({ ...click, detail: 2 }, 'S', command), false);
+  assert.equal(f.sidebarRight.active(), f.old);
+  const pending = launch(click, 'S', command);
+  await assert.rejects(launch(click, 'S', command), errorKey('pending'));
+  f.publish();
+  assert.equal(await pending, true);
+  assert.equal(subscriptions.size, 0);
+  assert.deepEqual(f.writes, [['echo hello\r', true]]);
+  const stale = launch(click, 'S', command);
+  for (const cb of subscriptions) cb();
+  await assert.rejects(stale, errorKey('changed'));
+  dispose();
+  assert.equal(await launch(click, 'S', command), false);
+  assert.equal(f.writes.length, 1);
 });

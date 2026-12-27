@@ -12,6 +12,7 @@ const profiles = {
 const transcripts = ['console', 'terminal', 'shell-session', 'shellsession'];
 const languages = [...Object.keys(profiles), ...transcripts];
 const supportedKinds = new Set(Object.values(profiles).flat());
+const singleLine = new Set(['powershell', 'pwsh', 'ps1', 'cmd', 'bat', 'batch']);
 
 function snippet(lang, code, streaming = false) {
   if (streaming || (lang && !languages.includes(lang)) || !code.trim()) return null;
@@ -26,9 +27,12 @@ function snippet(lang, code, streaming = false) {
     // prompt cannot be split safely: the user can select the script instead.
     const commands = lines.filter(line => prompt.test(line)).map(line => line.replace(prompt, ''));
     if (commands.some(line => /\\\s*$/.test(line))) return null;
-    return { lang: lang || 'shell', text: commands.join('\n'), prompted: true };
+    const body = commands.join('\n');
+    if (singleLine.has(lang) && /[\n\t]/.test(body)) return null;
+    return { lang: lang || 'shell', text: body, prompted: true };
   }
   if (lang && !first) return null;
+  if (singleLine.has(lang) && /[\n\t]/.test(text)) return null;
   return { lang, text, prompted: false };
 }
 
@@ -95,7 +99,26 @@ async function discover(ctx, sessionId, lang, signal) {
   if (!result.ok) throw result.error;
   const shell = chooseShell(lang, choices);
   if (!shell) throw new RunError('noShell');
-  return { shell, environment: result.value, changesShell: choices.selectedShell !== shell.path };
+  return { shell, environment: result.value };
+}
+
+async function isIdle(sessionId, terminalId, signal) {
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  const timer = setTimeout(cancel, 1500);
+  signal.addEventListener('abort', cancel, { once: true });
+  try {
+    const response = await fetch('/api/local-chat-run/idle', {
+      credentials: 'same-origin', mode: 'same-origin', cache: 'no-store', redirect: 'error',
+      headers: { 'X-DSH-Chat-Session': encodeURIComponent(sessionId), 'X-DSH-Chat-Terminal': terminalId },
+      signal: controller.signal,
+    });
+    return response.ok && (await response.json()).idle === true;
+  } catch { return false; }
+  finally {
+    clearTimeout(timer);
+    signal.removeEventListener('abort', cancel);
+  }
 }
 
 function waitForConnection(view, signal) {
@@ -122,238 +145,187 @@ function waitForConnection(view, signal) {
   });
 }
 
-// Reuse exactly the view DSH mounts for the new tab. No attacher of our own,
-// no input to pre-existing tabs, no click replay on reconnect or remount.
-async function runInTerminal(ctx, sessionId, target, text, signal) {
+function matches(state, id, target) {
+  const { phase, writable, info } = state;
+  return phase === 'connected' && writable && info?.id === id && info.state === 'running'
+    && info.origin === 'user' && info.control === 'user'
+    && info.cwd === target.environment.cwd && info.shell.path === target.shell.path;
+}
+
+function checkActive(sidebar, sessionId, tab) {
+  const current = sidebar.active();
+  if (sidebar.mounted.getSnapshot() !== sessionId || current?.id !== tab?.id
+    || current?.contentId !== tab?.contentId) throw new RunError('changed');
+}
+
+// Never attach to a background terminal or take input control from another
+// window. Only the already selected, live user terminal is eligible for reuse.
+async function reusable(ctx, sessionId, tab, id, target, signal, probe) {
+  const terminals = ctx.webTerminals;
+  const view = terminals.view(sessionId, tab.id, tab.contentId, id);
+  const before = view.state.getSnapshot();
+  if (view.id !== id || !matches(before, id, target)) return;
+  const idle = await probe(sessionId, id, signal);
+  signal.throwIfAborted();
+  checkActive(ctx.sidebarRight, sessionId, tab);
+  if (!idle || terminals.boundTerminal(sessionId, tab.contentId) !== id
+    || view.state.getSnapshot() !== before) return;
+  if (!ctx.sidebarRight.isExpanded()) ctx.sidebarRight.toggleExpanded();
+  return view;
+}
+
+// Queue one submission on the native terminal view. Never retry a write, even
+// if its status becomes uncertain, or let a late connection replay the click.
+async function runInTerminal(ctx, sessionId, target, text, signal, probe = isIdle) {
   const { sidebarRight: sidebar, webTerminals: terminals } = ctx;
   const { shell, environment } = target;
   const input = terminalInput(text, shell.path, environment);
   signal.throwIfAborted();
   if (sidebar.mounted.getSnapshot() !== sessionId) throw new RunError('changed');
-  const previous = sidebar.tabsIn(sessionId);
-  sidebar.openTabIn(sessionId, 'terminal', { params: { shellPath: shell.path } });
-  const tab = sidebar.active();
-  if (tab?.kind !== 'terminal' || previous.some(old => old.id === tab.id || old.contentId === tab.contentId)
-    || sidebar.mounted.getSnapshot() !== sessionId) {
-    throw new RunError('unavailable');
-  }
-  const view = terminals.view(sessionId, tab.id, tab.contentId, undefined, shell.path);
-  await waitForConnection(view, signal);
+  let tab = sidebar.active();
+  const id = tab?.kind === 'terminal' && terminals.boundTerminal?.(sessionId, tab.contentId);
+  let view = id ? await reusable(ctx, sessionId, tab, id, target, signal, probe) : undefined;
   signal.throwIfAborted();
-  const { phase, writable, info, environment: actual } = view.state.getSnapshot();
-  const current = sidebar.active();
-  if (sidebar.mounted.getSnapshot() !== sessionId || !sidebar.isExpanded()
-    || current?.contentId !== tab.contentId || current?.id !== tab.id
-    || !info || info.cwd !== environment.cwd || info.shell.path !== shell.path) throw new RunError('changed');
-  if (phase !== 'connected' || !writable || info.id !== view.id || info.state !== 'running'
-    || info.origin !== 'user' || info.control !== 'user') throw new RunError('unavailable');
-  if (new TextEncoder().encode(input).length > actual.maxInputBytes) throw new RunError('tooLong');
+  checkActive(sidebar, sessionId, tab);
+  if (!view) {
+    const previous = sidebar.tabsIn(sessionId);
+    sidebar.openTabIn(sessionId, 'terminal', { params: { shellPath: shell.path } });
+    tab = sidebar.active();
+    if (tab?.kind !== 'terminal' || previous.some(old => old.id === tab.id || old.contentId === tab.contentId)
+      || sidebar.mounted.getSnapshot() !== sessionId) throw new RunError('unavailable');
+    view = terminals.view(sessionId, tab.id, tab.contentId, undefined, shell.path);
+    await waitForConnection(view, signal);
+  }
+  signal.throwIfAborted();
+  checkActive(sidebar, sessionId, tab);
+  const state = view.state.getSnapshot();
+  if (!sidebar.isExpanded() || state.info?.cwd !== environment.cwd || state.info?.shell.path !== shell.path) {
+    throw new RunError('changed');
+  }
+  if (!matches(state, view.id, target)) throw new RunError('unavailable');
+  if (new TextEncoder().encode(input).length > state.environment.maxInputBytes) throw new RunError('tooLong');
   try { view.write(input, true); }
   catch { throw new RunError('checkTerminal'); }
   const after = view.state.getSnapshot();
   if (after.phase !== 'connected' || !after.writable) throw new RunError('checkTerminal');
 }
 
+// Shared by the code and selection actions. Only a real click starts work;
+// mounting, reconnecting or switching sessions cannot start a command.
+function createLauncher(ctx) {
+  let active;
+  let disposed = false;
+  ctx.effect(() => () => {
+    disposed = true;
+    active?.abort(new RunError('changed'));
+  });
+  return async function launch(event, sessionId, command) {
+    if (!event.isTrusted || event.detail > 1 || disposed) return false;
+    if (!command) throw new RunError('continued');
+    if (active) throw new RunError('pending');
+    const sidebar = ctx.sidebarRight;
+    if (sidebar.mounted.getSnapshot() !== sessionId) throw new RunError('changed');
+    const tab = sidebar.active();
+    const controller = new AbortController();
+    const off = sidebar.mounted.subscribe(() => controller.abort(new RunError('changed')));
+    active = controller;
+    const timer = setTimeout(() => controller.abort(new RunError('timeout')), 20000);
+    try {
+      const { signal } = controller;
+      const target = await discover(ctx, sessionId, command.lang, signal);
+      checkActive(sidebar, sessionId, tab);
+      await runInTerminal(ctx, sessionId, target, command.text, signal);
+      return true;
+    } catch (error) {
+      throw controller.signal.aborted ? controller.signal.reason : error;
+    } finally {
+      off();
+      clearTimeout(timer);
+      if (active === controller) active = undefined;
+    }
+  };
+}
+
 
 function chatRunPlugin(React, id, dictionaries, css) {
-  const { createElement: h, useEffect, useId, useLayoutEffect, useRef, useState } = React;
+  const { createElement: h, useState } = React;
   const locale = 'localChatRun';
 
   function Play() {
     return h('svg', { width: 14, height: 14, viewBox: '0 0 16 16', 'aria-hidden': true, fill: 'none' },
-      h('path', { d: 'M4.25 3.2a.7.7 0 0 1 1.06-.6l7.53 4.8a.71.71 0 0 1 0 1.2l-7.53 4.8a.7.7 0 0 1-1.06-.6z',
-        stroke: 'currentColor', strokeWidth: 1.5, strokeLinejoin: 'round' }));
-  }
-
-  function message(error, t) {
-    if (error instanceof RunError) return t(error.message);
-    return [t('failed'), error?.message].filter(Boolean).join(' ');
+      h('path', { d: 'M3 2.75a1 1 0 0 1 1.5-.87l9 5.25a1 1 0 0 1 0 1.74l-9 5.25a1 1 0 0 1-1.5-.87Z',
+        stroke: 'currentColor', strokeWidth: 1, vectorEffect: 'non-scaling-stroke', strokeLinejoin: 'round' }));
   }
 
   return {
     inject: ['slots', 'locale', 'sidebarRight', 'webTerminals', 'remote', 'remote.terminal'],
     apply(ctx) {
       ctx.effect(() => ctx.locale.register(locale, dictionaries));
-      // The selection pill disappears immediately. A single frame-level owner
-      // keeps its immutable command snapshot alive only while being reviewed.
-      let review;
+      const launch = createLauncher(ctx);
 
-      function Fence({ sessionId, lang, code, streaming, children, useAccess, t }) {
-        const allowed = useAccess('terminal/create');
-        const attach = useAccess('terminal/attach');
-        const command = allowed && attach ? snippet(lang, code, streaming) : null;
-        if (!command) return children;
-        return h('div', { className: 'dcr-fence' },
-          h('div', { className: 'dcr-toolbar', 'data-text-interaction-exclude': '' },
-            h('button', {
-              className: 'dcr-action', type: 'button', title: t('review'), 'aria-label': t('review'),
-              'aria-haspopup': 'dialog', onClick(event) {
-                if (event.isTrusted) review?.({ sessionId, command });
-              },
-            }, h(Play), h('span', null, t('run')))),
-          children);
-      }
-
-      function Selection({ sessionId, readText, clearSelection, dismiss, useAccess, t }) {
-        const allowed = useAccess('terminal/create');
-        const attach = useAccess('terminal/attach');
-        if (!allowed || !attach) return null;
-        return h('button', {
-          type: 'button', className: 'dcr-selection', 'aria-haspopup': 'dialog', title: t('selection'),
-          'aria-label': t('selection'), onPointerDown: event => event.preventDefault(),
-          onClick(event) {
-            if (!event.isTrusted) return;
-            const text = readText();
-            const command = snippet('', text ?? '');
-            if (command) {
-              review?.({ sessionId, command });
-              clearSelection();
-            } else if (text?.trim()) {
-              review?.({ sessionId, command: { text, blocked: true } });
-            }
-            dismiss();
-          },
-        }, h(Play), t('run'));
-      }
-
-      function Review({ sessionId, command, dismiss, t, useSessionAccess }) {
-        const dialog = useRef(null);
-        const active = useRef(null);
-        const title = useId();
-        const warning = useId();
-        const feedback = useId();
-        const [text, setText] = useState(command.text);
-        const [target, setTarget] = useState(null);
+      function Action({ sessionId, t, command, selection }) {
+        const [pending, setPending] = useState(false);
         const [error, setError] = useState(null);
-        const [starting, setStarting] = useState(false);
-        const [attempt, setAttempt] = useState(0);
-        const create = useSessionAccess(sessionId, 'terminal/create');
-        const attach = useSessionAccess(sessionId, 'terminal/attach');
-        const allowed = create && attach;
-
-        useLayoutEffect(() => {
-          const node = dialog.current;
-          node.showModal();
-          const check = () => {
-            if (ctx.sidebarRight.mounted.getSnapshot() !== sessionId) {
-              active.current?.abort();
-              dismiss(null);
-            }
-          };
-          const off = ctx.sidebarRight.mounted.subscribe(check);
-          check();
-          return () => {
-            off();
-            active.current?.abort();
-            node.close();
-          };
-        }, [sessionId, dismiss]);
-
-        useEffect(() => {
-          if (!allowed || command.blocked) {
-            active.current?.abort();
-            setStarting(false);
-            return;
-          }
-          const controller = new AbortController();
-          const timer = setTimeout(() => controller.abort(new RunError('timeout')), 15000);
-          setTarget(null);
+        const label = t(selection ? 'selection' : 'block');
+        const message = error instanceof RunError ? t(error.message) : error && t('failed');
+        async function run(event) {
+          if (!event.isTrusted || event.detail > 1 || pending) return;
+          const text = selection?.readText();
+          if (selection && !text?.trim()) { selection.dismiss(); return; }
+          setPending(true);
           setError(null);
-          discover(ctx, sessionId, command.lang, controller.signal).then(setTarget, reason => {
-            if (!controller.signal.aborted || controller.signal.reason instanceof RunError) {
-              setError(controller.signal.aborted ? controller.signal.reason : reason);
-            }
-          }).finally(() => clearTimeout(timer));
-          return () => { clearTimeout(timer); controller.abort(); };
-        }, [sessionId, command, attempt, allowed]);
-
-        let issue = null;
-        if (target) {
-          try { terminalInput(text, target.shell.path, target.environment); }
-          catch (reason) { issue = reason; }
-        }
-        const closeOnly = command.blocked || (error instanceof RunError && error.message === 'checkTerminal');
-        const problem = !allowed ? t('denied') : command.blocked ? t('continued') : (error || issue) && message(error || issue, t);
-        const pending = !problem && (!target || starting);
-
-        function cancel() {
-          active.current?.abort();
-          dismiss(null);
-        }
-
-        async function confirm(event) {
-          if (!event.isTrusted || active.current || !target || problem || pending) return;
-          const controller = new AbortController();
-          active.current = controller;
-          setStarting(true);
-          const timer = setTimeout(() => controller.abort(new RunError('timeout')), 20000);
           try {
-            await runInTerminal(ctx, sessionId, target, text, controller.signal);
-            dismiss(null);
-          } catch (reason) {
-            if (!controller.signal.aborted || controller.signal.reason instanceof RunError) {
-              setError(controller.signal.aborted ? controller.signal.reason : reason);
-              setStarting(false);
+            const sent = await launch(event, sessionId, selection ? snippet('', text) : command);
+            if (sent && selection) {
+              if (selection.readText() === text) selection.clearSelection();
+              selection.dismiss();
             }
-          } finally {
-            clearTimeout(timer);
-            active.current = null;
-          }
+          } catch (reason) {
+            setError(reason);
+          } finally { setPending(false); }
         }
-
-        return h('dialog', {
-          ref: dialog, className: 'dcr-dialog', 'aria-labelledby': title, 'aria-describedby': warning,
-          onCancel(event) { event.preventDefault(); cancel(); },
-          onClick(event) { if (event.target === event.currentTarget) cancel(); },
-        }, h('div', { className: 'dcr-panel' },
-          h('header', null,
-            h('h2', { id: title }, t('title')),
-            h('button', { type: 'button', className: 'dcr-close', 'aria-label': t('cancel'), onClick: cancel },
-              h('svg', { width: 16, height: 16, viewBox: '0 0 16 16', 'aria-hidden': true },
-                h('path', { d: 'm3 3 10 10M3 13 13 3', stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round' })))),
-          h('div', { className: 'dcr-body' },
-            target && h('dl', null,
-              h('dt', null, t('directory')), h('dd', { dir: 'ltr' }, target.environment.cwd),
-              h('dt', null, t('shell')), h('dd', { dir: 'ltr' }, target.shell.path)),
-            h('label', null, t(closeOnly ? 'preview' : command.prompted ? 'prompts' : 'command'),
-              h('textarea', {
-                value: text, rows: Math.min(12, Math.max(3, text.split('\n').length + 1)),
-                dir: 'ltr', autoCapitalize: 'off', autoCorrect: 'off', spellCheck: false, readOnly: starting || closeOnly,
-                'aria-invalid': !!issue, 'aria-describedby': problem ? `${warning} ${feedback}` : warning,
-                onChange: event => setText(event.target.value),
-              })),
-            h('p', { id: warning }, t('warning'), target?.changesShell && ` ${t('remember')}`)),
-          pending && h('div', { className: 'dcr-progress', role: 'status' }, t(starting ? 'starting' : 'loading'),
-            h('progress', { 'aria-label': t(starting ? 'starting' : 'loading') })),
-          problem && h('p', { id: feedback, className: 'dcr-error', role: 'alert' }, problem),
-          h('footer', null,
-            h('button', { type: 'button', onClick: cancel }, t(closeOnly ? 'close' : 'cancel')),
-            closeOnly ? null : error && allowed ? h('button', { type: 'button', onClick: () => setAttempt(value => value + 1) }, t('refresh'))
-              : h('button', { className: 'dcr-confirm', type: 'button', disabled: Boolean(problem || pending || !target), onClick: confirm },
-                h(Play), t('confirm')))));
+        const button = h('button', {
+          type: 'button', className: selection ? 'dcr-selection' : 'dcr-action',
+          title: message || label, 'aria-label': pending ? t('starting') : label,
+          'aria-busy': pending, disabled: pending, onClick: run,
+          onPointerDown: selection ? event => event.preventDefault() : undefined,
+        }, h(Play), selection && h('span', null, pending ? t('starting') : t('run')));
+        if (selection) return h(React.Fragment, null, button,
+          message && h('span', { role: 'alert', className: 'dcr-selection-error', title: message }, message));
+        return h(React.Fragment, null,
+          message && h('div', { role: 'alert', className: 'dcr-error', 'data-text-interaction-exclude': '' }, message),
+          h('div', { className: 'dcr-toolbar', 'data-text-interaction-exclude': '' }, button));
       }
 
-      function Overlay({ t, useSessionAccess, useDocumentPortal }) {
-        const [request, setRequest] = useState(null);
-        const Portal = useDocumentPortal();
-        useLayoutEffect(() => {
-          review = next => setRequest(current => current ?? next);
-          return () => { review = undefined; };
-        }, []);
-        return h(React.Fragment, null, h('style', null, css),
-          request && h(Portal, null, h(Review, { ...request, t, useSessionAccess, dismiss: setRequest })));
+      function useCanRun({ useAccess }) {
+        const create = useAccess('terminal/create');
+        const attach = useAccess('terminal/attach');
+        return create && attach;
+      }
+
+      function Fence(props) {
+        const { sessionId, lang, code, streaming, children, t } = props;
+        const command = useCanRun(props) && snippet(lang, code, streaming);
+        if (!command) return children;
+        return h('div', { className: 'dcr-fence' }, h(Action, { sessionId, command, t }), children);
+      }
+
+      function Selection(props) {
+        if (!useCanRun(props)) return null;
+        return h(Action, { sessionId: props.sessionId, selection: props, t: props.t });
       }
 
       function register(name, component, options = {}) {
         ctx.slots.inject(name, () => ctx.slots.register({ name, id, locale, ...options }, component));
       }
-      register('shell.overlay', Overlay);
+      // One stylesheet for the whole chat. This seat never renders a dialog or a notification.
+      register('shell.overlay', () => h('style', null, css), { id: `${id}/styles` });
       register('conversation.chat.selection-actions', Selection);
       for (const key of languages) register('conversation.chat.markdown.fence', Fence, { key });
     },
   };
 }
 
-    return chatRunPlugin(require('react'), "@local/dsh-chat-run", {"zh":{"run":"运行","review":"在新终端运行代码块","selection":"在新终端运行所选命令","title":"在新终端运行","directory":"工作目录","shell":"Shell","command":"命令（可编辑）","preview":"命令预览","continued":"无法从带 $ 提示符的续行示例中提取完整命令。请只选命令正文，不要包含提示符和输出。","prompts":"命令（只提取了 $ 提示符后的行，可编辑）","warning":"命令将以终端用户的权限执行，不受 Agent 沙箱限制。请只运行你信任的命令。","remember":"DSH 会记住本次使用的 Shell。","confirm":"确认运行","cancel":"取消","close":"关闭","refresh":"重新检查","loading":"正在检查工作目录和 Shell…","starting":"正在打开终端…","empty":"请输入命令。","control":"命令含有控制符或不可见格式字符，请删除后再运行。","tooLong":"命令过长，请缩短命令或改用脚本文件。","oneLine":"PowerShell 和 CMD 仅支持单行命令，请去掉换行和制表符。","noShell":"当前环境没有可用的对应 Shell，请在侧栏终端检查已安装的 Shell。","denied":"当前会话没有新建或写入终端的权限。","failed":"无法打开终端。","timeout":"等待终端超时，未发送命令。请检查连接后重试。","changed":"会话、终端或工作目录已变化，未发送命令。请重新核对。","limit":"已达到会话的终端数量上限。请先关闭不用的终端标签页。","unavailable":"新终端不可写，未发送命令。请检查侧栏终端。","checkTerminal":"无法确认是否发送成功。请先检查侧栏终端，避免重复执行。"},"en":{"run":"Run","review":"Run code block in a new terminal","selection":"Run selection in a new terminal","title":"Run in a new terminal","directory":"Directory","shell":"Shell","command":"Command (editable)","preview":"Command preview","continued":"Cannot safely extract a continued command from a $ prompt. Select the entire command without prompts or output.","prompts":"Commands from $ prompt lines only (editable)","warning":"This runs with the terminal user's permissions, outside the agent sandbox. Only run commands you trust.","remember":"DSH will remember this shell.","confirm":"Confirm and run","cancel":"Cancel","close":"Close","refresh":"Check again","loading":"Checking directory and shell…","starting":"Opening terminal…","empty":"Enter a command.","control":"Remove control or invisible formatting characters before running.","tooLong":"Command too long. Shorten it or use a script file.","oneLine":"PowerShell and CMD support single lines only. Remove line breaks and tabs.","noShell":"No compatible shell found. Check available shells in the sidebar.","denied":"You cannot create or write to a terminal in this session.","failed":"Could not open the terminal.","timeout":"Terminal timed out. Nothing was sent. Check the connection and try again.","changed":"Session, terminal or directory changed. Nothing was sent. Review again.","limit":"Terminal limit reached. Close unused terminal tabs first.","unavailable":"Cannot write to the new terminal. Nothing was sent. Check the sidebar.","checkTerminal":"Could not verify delivery. Check the sidebar terminal before running again."}}, "/* Keep the stock Chat toolbar, code, wrap toggle and clipboard control intact.\n   Reserve the trailing end of its semantic banner for a sibling sticky action. */\n.dcr-fence {\n  --dcr-action-width: 64px;\n  position: relative;\n  display: flow-root;\n  isolation: isolate;\n  container-type: inline-size;\n}\n.dcr-fence [data-code-block-banner] {\n  padding-inline-end: calc(var(--dcr-action-width) + 20px);\n}\n.dcr-toolbar {\n  position: sticky;\n  top: 0;\n  z-index: 7;\n  height: 42px;\n  margin-bottom: -42px;\n  padding-inline-end: 10px;\n  display: flex;\n  align-items: center;\n  justify-content: flex-end;\n  pointer-events: none;\n  user-select: none;\n}\n.dcr-toolbar .dcr-action, .dcr-selection, .dcr-dialog button {\n  box-sizing: border-box;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  pointer-events: auto;\n  gap: 5px;\n  margin: 0;\n  border: 0;\n  background: transparent;\n  padding: 5px 10px;\n  font: inherit;\n  font-size: 13px;\n  line-height: 20px;\n  white-space: nowrap;\n  color: var(--dsw-alias-label-primary);\n  cursor: pointer;\n}\n.dcr-toolbar .dcr-action {\n  width: var(--dcr-action-width);\n  padding-inline: 4px;\n  border-radius: 8px;\n  font-weight: 500;\n  background: color-mix(in srgb, var(--dsw-alias-brand-primary) 10%, transparent);\n}\n.dcr-action svg, .dcr-selection svg { color: var(--dsw-alias-brand-primary); }\n.dcr-selection { border-radius: 0; border-inline-start: 1px solid var(--dsw-alias-border-l1); }\n@container (width < 220px) {\n  .dcr-toolbar .dcr-action, .dcr-fence [data-code-block-banner] { --dcr-action-width: 34px; }\n  .dcr-toolbar .dcr-action span { display: none; }\n}\n.dcr-dialog {\n  box-sizing: border-box;\n  position: fixed;\n  pointer-events: auto;\n  inset: 0;\n  margin: auto;\n  padding: 0;\n  max-width: none;\n  width: min(540px, 100vw - 32px);\n  max-height: calc(100dvh - 48px);\n  border-radius: 20px;\n  border: 1px solid var(--dsw-alias-border-l1);\n  background: var(--dsw-alias-bg-layer-2);\n  color: var(--dsw-alias-label-primary);\n  box-shadow: 0 12px 48px var(--dsw-alias-border-l2);\n  font: inherit;\n  font-size: 14px;\n  line-height: 1.5;\n  overscroll-behavior: contain;\n}\n.dcr-dialog::backdrop {\n  pointer-events: auto;\n  background: var(--dsw-alias-bg-mask-1);\n  backdrop-filter: blur(3px);\n}\n.dcr-panel {\n  box-sizing: border-box;\n  max-height: calc(100dvh - 52px);\n  padding: 18px 22px 22px;\n  display: flex;\n  flex-direction: column;\n  gap: 14px;\n}\n.dcr-panel header, .dcr-panel footer { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }\n.dcr-panel header { justify-content: space-between; }\n.dcr-panel footer { justify-content: flex-end; }\n.dcr-panel h2 { margin: 0; font-size: 16px; font-weight: 600; }\n.dcr-body { min-height: 0; overflow: auto; overscroll-behavior: contain; overflow-wrap: anywhere; }\n.dcr-body dl {\n  margin: 0 0 12px;\n  display: grid;\n  grid-template-columns: auto minmax(0, 1fr);\n  gap: 4px 12px;\n  align-items: baseline;\n  font-size: 13px;\n}\n.dcr-body dt, .dcr-body p { color: var(--dsw-alias-label-secondary); }\n.dcr-body dd { margin: 0; white-space: pre-wrap; font-family: ui-monospace, monospace; }\n.dcr-body textarea {\n  display: block;\n  box-sizing: border-box;\n  width: 100%;\n  min-height: 70px;\n  max-height: 40dvh;\n  margin: 6px 0 0;\n  padding: 10px 12px;\n  border: 1px solid var(--dsw-alias-border-l2);\n  border-radius: 10px;\n  background: var(--dsw-alias-bg-base);\n  font: 14px/1.55 ui-monospace, monospace;\n  color: inherit;\n  tab-size: 4;\n  resize: vertical;\n  overflow-wrap: anywhere;\n}\n.dcr-body p { margin: 10px 0 0; font-size: 13px; }\n.dcr-error, .dcr-progress { margin: 0; font-size: 13px; flex: none; }\n.dcr-error { color: var(--dsw-alias-state-error-primary); overflow-wrap: anywhere; max-height: 20dvh; overflow: auto; }\n.dcr-progress progress { display: block; width: 100%; height: 6px; accent-color: var(--dsw-alias-brand-primary); }\n.dcr-dialog button { border-radius: 10px; min-height: 36px; padding: 6px 14px; font-size: 14px; }\n.dcr-dialog .dcr-close { padding: 0; width: 32px; min-height: 32px; }\n.dcr-dialog footer button { background: var(--dsw-alias-bg-base); }\n.dcr-dialog footer .dcr-confirm { background: var(--dsw-alias-label-primary); color: var(--dsw-alias-bg-base); }\n.dcr-dialog button:disabled { opacity: .5; cursor: not-allowed; }\n.dcr-action:focus-visible, .dcr-dialog :is(button,textarea):focus-visible, .dcr-selection:focus-visible {\n  outline: 2px solid var(--dsw-alias-brand-primary);\n  outline-offset: -2px;\n}\n@media (hover: hover) {\n  .dcr-toolbar .dcr-action:hover, .dcr-selection:hover, .dcr-dialog button:enabled:not(.dcr-confirm):hover {\n    background: var(--dsw-alias-interactive-bg-hover);\n  }\n  .dcr-dialog .dcr-confirm:enabled:hover { opacity: .88; }\n}\n@media (pointer: coarse) {\n  .dcr-toolbar .dcr-action { min-height: 40px; }\n  .dcr-selection, .dcr-dialog button { min-height: 44px; }\n  .dcr-dialog .dcr-close { width: 44px; min-height: 44px; }\n  .dcr-body textarea { font-size: 16px; }\n}\n@media (max-width: 440px), (max-height: 440px) {\n  .dcr-panel { padding: 12px 14px 16px; gap: 10px; }\n}\n");
+    return chatRunPlugin(require('react'), "@local/dsh-chat-run", {"zh":{"run":"运行","block":"直接在侧栏终端运行代码块","selection":"直接在侧栏终端运行所选命令","starting":"发送中","pending":"上一条命令正在发送。","continued":"请只选命令正文，不含 $ 或输出。","empty":"命令为空。","control":"命令含控制符或不可见字符，未发送。","tooLong":"命令过长，请改用脚本文件。","oneLine":"PowerShell 和 CMD 仅支持单行命令。","noShell":"当前环境没有对应的 Shell。","failed":"无法打开终端，请检查侧栏。","timeout":"等待终端超时，未发送命令。","changed":"会话、终端或工作目录已变化，未发送命令。","limit":"终端数量已达上限，请关闭不用的标签页。","unavailable":"终端不可写，未发送命令。","checkTerminal":"请先查看终端，避免重复执行。"},"en":{"run":"Run","block":"Run code block immediately in the sidebar terminal","selection":"Run selection immediately in the sidebar terminal","starting":"Sending","pending":"A command is being sent.","continued":"Select only the command, without prompts or output.","empty":"Empty command.","control":"Remove control or invisible formatting characters.","tooLong":"Command too long. Use a script file.","oneLine":"PowerShell and CMD support single lines only.","noShell":"No compatible shell found.","failed":"Cannot open terminal. Check the sidebar.","timeout":"Terminal timed out. Nothing was sent.","changed":"Session, terminal or directory changed. Nothing was sent.","limit":"Terminal limit reached. Close unused tabs.","unavailable":"Terminal not writable. Nothing was sent.","checkTerminal":"Check the terminal before running again."}}, "/* Match DSH's code card: 24px actions, 4px gaps, 18px trailing inset. */\n.dcr-fence {\n  --dcr-action-size: 24px;\n  --dcr-inset: 18px;\n  position: relative;\n  display: flow-root;\n  isolation: isolate;\n}\n.dcr-fence [data-code-block-banner] {\n  padding-inline-end: calc(var(--dcr-inset) + var(--dcr-action-size) + 4px);\n}\n.dcr-toolbar {\n  position: sticky;\n  top: 0;\n  z-index: 7;\n  box-sizing: border-box;\n  height: 42px;\n  margin-bottom: -42px;\n  padding-block: 10px 8px;\n  padding-inline-end: var(--dcr-inset);\n  display: flex;\n  align-items: center;\n  justify-content: flex-end;\n  pointer-events: none;\n  user-select: none;\n}\n.dcr-toolbar .dcr-action, .dcr-selection {\n  box-sizing: border-box;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  pointer-events: auto;\n  margin: 0;\n  border: 0;\n  background: transparent;\n  cursor: pointer;\n}\n.dcr-toolbar .dcr-action {\n  width: var(--dcr-action-size);\n  height: var(--dcr-action-size);\n  padding: 0;\n  border-radius: var(--dsw-radius-sm, 8px);\n  color: var(--dsw-alias-label-secondary);\n}\n.dcr-selection {\n  gap: 5px;\n  padding: 5px 10px;\n  font: inherit;\n  font-size: 13px;\n  line-height: 20px;\n  white-space: nowrap;\n  color: var(--dsw-alias-label-primary);\n  border-radius: 0;\n  border-inline-start: 1px solid var(--dsw-alias-border-l1);\n}\n.dcr-selection svg { color: var(--dsw-alias-brand-primary); }\n.dcr-action:disabled, .dcr-selection:disabled { opacity: .72; cursor: progress; }\n.dcr-action:active, .dcr-selection:active { opacity: .7; }\n.dcr-action:focus-visible {\n  outline: 1px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));\n  outline-offset: 2px;\n}\n.dcr-selection:focus-visible {\n  outline: 2px solid var(--dsw-alias-brand-primary);\n  outline-offset: -2px;\n}\n.dcr-error, .dcr-selection-error {\n  color: var(--dsw-alias-state-error-primary);\n  font-size: 13px;\n  line-height: 18px;\n  overflow-wrap: anywhere;\n  user-select: none;\n}\n.dcr-error { padding: 8px 12px; }\n.dcr-selection-error { max-width: min(160px, 36vw); padding: 5px 12px 5px 0; white-space: normal; }\n@media (hover: hover) {\n  .dcr-toolbar .dcr-action:enabled:hover, .dcr-selection:enabled:hover {\n    background: var(--dsw-alias-interactive-bg-hover);\n  }\n}\n@media (pointer: coarse) {\n  .dcr-selection { min-height: 44px; }\n}\n");
   },
 });
