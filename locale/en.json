@@ -5,9 +5,10 @@
   },
   "ui": {
     "run": "Run",
-    "block": "Run code block immediately in the sidebar terminal",
-    "selection": "Run selection immediately in the sidebar terminal",
+    "block": "Run code block immediately in the sidebar terminal, outside the agent sandbox",
+    "selection": "Run selection immediately in the sidebar terminal, outside the agent sandbox",
     "starting": "Sending",
+    "sent": "Command sent to the terminal",
     "pending": "A command is being sent.",
     "continued": "Select only the command, without prompts or output.",
     "empty": "Empty command.",

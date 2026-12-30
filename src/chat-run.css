@@ -3,6 +3,7 @@
   --dcr-action-size: 24px;
   --dcr-inset: 18px;
   position: relative;
+  min-width: 0;
   display: flow-root;
   isolation: isolate;
 }
@@ -42,42 +43,84 @@
   border-radius: var(--dsw-radius-sm, 8px);
   color: var(--dsw-alias-label-secondary);
 }
+/* Keep the live region outside the busy button and out of the code selection. */
+.dcr-status {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  clip-path: inset(50%);
+  overflow: hidden;
+  white-space: nowrap;
+}
+/* The selection pill and its clipping are owned by QuoteSelection. */
+.dcr-selection-wrap {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  max-width: min(280px, 60vw);
+  vertical-align: middle;
+  font: 13px/20px var(--dsw-font-family);
+}
 .dcr-selection {
-  gap: 5px;
+  gap: 4px;
+  flex: none;
   padding: 5px 10px;
   font: inherit;
-  font-size: 13px;
-  line-height: 20px;
   white-space: nowrap;
   color: var(--dsw-alias-label-primary);
   border-radius: 0;
-  border-inline-start: 1px solid var(--dsw-alias-border-l1);
 }
-.dcr-selection svg { color: var(--dsw-alias-brand-primary); }
-.dcr-action:disabled, .dcr-selection:disabled { opacity: .72; cursor: progress; }
-.dcr-action:active, .dcr-selection:active { opacity: .7; }
+.dcr-action:disabled { cursor: default; }
+.dcr-action[aria-describedby] svg, .dcr-selection[aria-describedby] svg { color: var(--dsw-alias-state-error-primary); }
+.dcr-action[aria-busy='true'], .dcr-selection[aria-busy='true'] { color: var(--dsw-alias-label-tertiary); cursor: progress; }
 .dcr-action:focus-visible {
   outline: 1px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
   outline-offset: 2px;
 }
 .dcr-selection:focus-visible {
-  outline: 2px solid var(--dsw-alias-brand-primary);
+  background: var(--dsw-alias-button-floating-hover);
+  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
   outline-offset: -2px;
 }
 .dcr-error, .dcr-selection-error {
-  color: var(--dsw-alias-state-error-primary);
-  font-size: 13px;
+  min-width: 0;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
   line-height: 18px;
   overflow-wrap: anywhere;
   user-select: none;
 }
-.dcr-error { padding: 8px 12px; }
-.dcr-selection-error { max-width: min(160px, 36vw); padding: 5px 12px 5px 0; white-space: normal; }
+.dcr-error {
+  margin-bottom: 8px;
+  padding: 10px 12px;
+  background: var(--dsw-alias-bg-module-platform);
+  border-radius: var(--dsw-radius-md);
+}
+.dcr-error::before, .dcr-selection-error::before {
+  content: '';
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-inline-end: 6px;
+  vertical-align: middle;
+  border-radius: 50%;
+  background: var(--dsw-alias-state-error-primary);
+}
+.dcr-selection-error { padding: 5px 16px 5px 0; white-space: normal; }
 @media (hover: hover) {
-  .dcr-toolbar .dcr-action:enabled:hover, .dcr-selection:enabled:hover {
-    background: var(--dsw-alias-interactive-bg-hover);
-  }
+  .dcr-action:enabled:hover { background: var(--dsw-alias-interactive-bg-hover); }
+  .dcr-selection:enabled:hover { background: var(--dsw-alias-button-floating-hover); }
+}
+.dcr-action:enabled:active, .dcr-selection:enabled:active {
+  background: var(--dsw-alias-interactive-bg-active);
 }
 @media (pointer: coarse) {
   .dcr-selection { min-height: 44px; }
+  /* Expand into the reserved banner inset, never into the adjacent Copy button. */
+  .dcr-fence { --dcr-action-size: 40px; --dcr-inset: 10px; }
+  .dcr-toolbar { padding-block: 2px 0; }
 }
+@media (prefers-reduced-motion: no-preference) {
+  .dcr-action[aria-busy='true'] svg, .dcr-selection[aria-busy='true'] svg { animation: dcr-sending 1.5s linear infinite; }
+}
+@keyframes dcr-sending { to { transform: rotate(1turn); } }

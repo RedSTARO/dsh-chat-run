@@ -1,10 +1,9 @@
 {
   "name": "@local/dsh-chat-run",
   "description": "Run chat commands with one click in the current session’s sidebar terminal.",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "type": "module",
   "private": true,
-  "engines": { "dsh": "^0.3.0-rc.2 || 0.4.0-rc.1" },
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",

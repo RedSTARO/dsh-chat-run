@@ -247,14 +247,26 @@ function createLauncher(ctx) {
 }
 
 
+// The toolbar may be pinned long after the error notice has scrolled away.
+function runLabels(label, status, message, errorId) {
+  return {
+    title: message ? `${message}\n${label}` : status || label,
+    'aria-label': status || label,
+    'aria-describedby': message ? errorId : undefined,
+  };
+}
+
 function chatRunPlugin(React, id, dictionaries, css) {
-  const { createElement: h, useState } = React;
+  const { createElement: h, useEffect, useId, useState } = React;
   const locale = 'localChatRun';
 
-  function Play() {
-    return h('svg', { width: 14, height: 14, viewBox: '0 0 16 16', 'aria-hidden': true, fill: 'none' },
-      h('path', { d: 'M3 2.75a1 1 0 0 1 1.5-.87l9 5.25a1 1 0 0 1 0 1.74l-9 5.25a1 1 0 0 1-1.5-.87Z',
-        stroke: 'currentColor', strokeWidth: 1, vectorEffect: 'non-scaling-stroke', strokeLinejoin: 'round' }));
+  function RunIcon({ pending, sent, failed }) {
+    return h('svg', { width: 14, height: 14, viewBox: '0 0 16 16', 'aria-hidden': true, fill: 'none',
+      stroke: 'currentColor', strokeWidth: 1.4, strokeLinecap: 'round', strokeLinejoin: 'round' },
+      pending && h('circle', { cx: 8, cy: 8, r: 6, opacity: .25 }),
+      h('path', { d: pending ? 'M8 2a6 6 0 0 1 6 6' : sent ? 'M2.5 8.5 6 12l7.5-8'
+        : failed ? 'M7.1 2.5a1 1 0 0 1 1.8 0l5.7 10a1 1 0 0 1-.9 1.5H2.3a1 1 0 0 1-.9-1.5Z M8 6v3.25 M8 11.6v.1'
+        : 'M3 2.75a1 1 0 0 1 1.5-.87l9 5.25a1 1 0 0 1 0 1.74l-9 5.25a1 1 0 0 1-1.5-.87Z' }));
   }
 
   return {
@@ -265,36 +277,47 @@ function chatRunPlugin(React, id, dictionaries, css) {
 
       function Action({ sessionId, t, command, selection }) {
         const [pending, setPending] = useState(false);
+        const [sent, setSent] = useState(false);
         const [error, setError] = useState(null);
+        const errorId = useId();
         const label = t(selection ? 'selection' : 'block');
         const message = error instanceof RunError ? t(error.message) : error && t('failed');
+        // Like Copy, acknowledge the handoff briefly. The terminal owns the exit status.
+        useEffect(() => {
+          if (!sent) return;
+          const timer = window.setTimeout(() => setSent(false), 1000);
+          return () => window.clearTimeout(timer);
+        }, [sent]);
         async function run(event) {
-          if (!event.isTrusted || event.detail > 1 || pending) return;
+          if (!event.isTrusted || event.detail > 1 || pending || sent) return;
           const text = selection?.readText();
           if (selection && !text?.trim()) { selection.dismiss(); return; }
           setPending(true);
+          setSent(false);
           setError(null);
           try {
-            const sent = await launch(event, sessionId, selection ? snippet('', text) : command);
-            if (sent && selection) {
+            const submitted = await launch(event, sessionId, selection ? snippet('', text) : command);
+            if (submitted && selection) {
               if (selection.readText() === text) selection.clearSelection();
               selection.dismiss();
-            }
+            } else if (submitted) setSent(true);
           } catch (reason) {
             setError(reason);
           } finally { setPending(false); }
         }
+        const status = pending ? t('starting') : sent ? t('sent') : '';
         const button = h('button', {
           type: 'button', className: selection ? 'dcr-selection' : 'dcr-action',
-          title: message || label, 'aria-label': pending ? t('starting') : label,
-          'aria-busy': pending, disabled: pending, onClick: run,
+          ...runLabels(label, status, message, errorId),
+          'aria-busy': pending, disabled: pending || sent, onClick: run,
           onPointerDown: selection ? event => event.preventDefault() : undefined,
-        }, h(Play), selection && h('span', null, pending ? t('starting') : t('run')));
-        if (selection) return h(React.Fragment, null, button,
-          message && h('span', { role: 'alert', className: 'dcr-selection-error', title: message }, message));
+        }, h(RunIcon, { pending, sent, failed: !!message }), selection && h('span', null, pending ? status : t('run')));
+        if (selection) return h('span', { className: 'dcr-selection-wrap' }, button,
+          message && h('span', { id: errorId, role: 'alert', className: 'dcr-selection-error', title: message }, message));
         return h(React.Fragment, null,
-          message && h('div', { role: 'alert', className: 'dcr-error', 'data-text-interaction-exclude': '' }, message),
-          h('div', { className: 'dcr-toolbar', 'data-text-interaction-exclude': '' }, button));
+          message && h('div', { id: errorId, role: 'alert', className: 'dcr-error', 'data-text-interaction-exclude': '' }, message),
+          h('div', { className: 'dcr-toolbar', 'data-text-interaction-exclude': '' }, button,
+            h('span', { className: 'dcr-status', role: 'status' }, status)));
       }
 
       function useCanRun({ useAccess }) {
@@ -326,6 +349,6 @@ function chatRunPlugin(React, id, dictionaries, css) {
   };
 }
 
-    return chatRunPlugin(require('react'), "@local/dsh-chat-run", {"zh":{"run":"运行","block":"直接在侧栏终端运行代码块","selection":"直接在侧栏终端运行所选命令","starting":"发送中","pending":"上一条命令正在发送。","continued":"请只选命令正文，不含 $ 或输出。","empty":"命令为空。","control":"命令含控制符或不可见字符，未发送。","tooLong":"命令过长，请改用脚本文件。","oneLine":"PowerShell 和 CMD 仅支持单行命令。","noShell":"当前环境没有对应的 Shell。","failed":"无法打开终端，请检查侧栏。","timeout":"等待终端超时，未发送命令。","changed":"会话、终端或工作目录已变化，未发送命令。","limit":"终端数量已达上限，请关闭不用的标签页。","unavailable":"终端不可写，未发送命令。","checkTerminal":"请先查看终端，避免重复执行。"},"en":{"run":"Run","block":"Run code block immediately in the sidebar terminal","selection":"Run selection immediately in the sidebar terminal","starting":"Sending","pending":"A command is being sent.","continued":"Select only the command, without prompts or output.","empty":"Empty command.","control":"Remove control or invisible formatting characters.","tooLong":"Command too long. Use a script file.","oneLine":"PowerShell and CMD support single lines only.","noShell":"No compatible shell found.","failed":"Cannot open terminal. Check the sidebar.","timeout":"Terminal timed out. Nothing was sent.","changed":"Session, terminal or directory changed. Nothing was sent.","limit":"Terminal limit reached. Close unused tabs.","unavailable":"Terminal not writable. Nothing was sent.","checkTerminal":"Check the terminal before running again."}}, "/* Match DSH's code card: 24px actions, 4px gaps, 18px trailing inset. */\n.dcr-fence {\n  --dcr-action-size: 24px;\n  --dcr-inset: 18px;\n  position: relative;\n  display: flow-root;\n  isolation: isolate;\n}\n.dcr-fence [data-code-block-banner] {\n  padding-inline-end: calc(var(--dcr-inset) + var(--dcr-action-size) + 4px);\n}\n.dcr-toolbar {\n  position: sticky;\n  top: 0;\n  z-index: 7;\n  box-sizing: border-box;\n  height: 42px;\n  margin-bottom: -42px;\n  padding-block: 10px 8px;\n  padding-inline-end: var(--dcr-inset);\n  display: flex;\n  align-items: center;\n  justify-content: flex-end;\n  pointer-events: none;\n  user-select: none;\n}\n.dcr-toolbar .dcr-action, .dcr-selection {\n  box-sizing: border-box;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  pointer-events: auto;\n  margin: 0;\n  border: 0;\n  background: transparent;\n  cursor: pointer;\n}\n.dcr-toolbar .dcr-action {\n  width: var(--dcr-action-size);\n  height: var(--dcr-action-size);\n  padding: 0;\n  border-radius: var(--dsw-radius-sm, 8px);\n  color: var(--dsw-alias-label-secondary);\n}\n.dcr-selection {\n  gap: 5px;\n  padding: 5px 10px;\n  font: inherit;\n  font-size: 13px;\n  line-height: 20px;\n  white-space: nowrap;\n  color: var(--dsw-alias-label-primary);\n  border-radius: 0;\n  border-inline-start: 1px solid var(--dsw-alias-border-l1);\n}\n.dcr-selection svg { color: var(--dsw-alias-brand-primary); }\n.dcr-action:disabled, .dcr-selection:disabled { opacity: .72; cursor: progress; }\n.dcr-action:active, .dcr-selection:active { opacity: .7; }\n.dcr-action:focus-visible {\n  outline: 1px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));\n  outline-offset: 2px;\n}\n.dcr-selection:focus-visible {\n  outline: 2px solid var(--dsw-alias-brand-primary);\n  outline-offset: -2px;\n}\n.dcr-error, .dcr-selection-error {\n  color: var(--dsw-alias-state-error-primary);\n  font-size: 13px;\n  line-height: 18px;\n  overflow-wrap: anywhere;\n  user-select: none;\n}\n.dcr-error { padding: 8px 12px; }\n.dcr-selection-error { max-width: min(160px, 36vw); padding: 5px 12px 5px 0; white-space: normal; }\n@media (hover: hover) {\n  .dcr-toolbar .dcr-action:enabled:hover, .dcr-selection:enabled:hover {\n    background: var(--dsw-alias-interactive-bg-hover);\n  }\n}\n@media (pointer: coarse) {\n  .dcr-selection { min-height: 44px; }\n}\n");
+    return chatRunPlugin(require('react'), "@local/dsh-chat-run", {"zh":{"run":"运行","block":"在侧栏终端立即运行代码块（不受 Agent 沙箱限制）","selection":"在侧栏终端立即运行所选命令（不受 Agent 沙箱限制）","starting":"发送中","sent":"命令已发送到终端","pending":"上一条命令正在发送。","continued":"请只选命令正文，不含 $ 或输出。","empty":"命令为空。","control":"命令含控制符或不可见字符，未发送。","tooLong":"命令过长，请改用脚本文件。","oneLine":"PowerShell 和 CMD 仅支持单行命令。","noShell":"当前环境没有对应的 Shell。","failed":"无法打开终端，请检查侧栏。","timeout":"等待终端超时，未发送命令。","changed":"会话、终端或工作目录已变化，未发送命令。","limit":"终端数量已达上限，请关闭不用的标签页。","unavailable":"终端不可写，未发送命令。","checkTerminal":"请先查看终端，避免重复执行。"},"en":{"run":"Run","block":"Run code block immediately in the sidebar terminal, outside the agent sandbox","selection":"Run selection immediately in the sidebar terminal, outside the agent sandbox","starting":"Sending","sent":"Command sent to the terminal","pending":"A command is being sent.","continued":"Select only the command, without prompts or output.","empty":"Empty command.","control":"Remove control or invisible formatting characters.","tooLong":"Command too long. Use a script file.","oneLine":"PowerShell and CMD support single lines only.","noShell":"No compatible shell found.","failed":"Cannot open terminal. Check the sidebar.","timeout":"Terminal timed out. Nothing was sent.","changed":"Session, terminal or directory changed. Nothing was sent.","limit":"Terminal limit reached. Close unused tabs.","unavailable":"Terminal not writable. Nothing was sent.","checkTerminal":"Check the terminal before running again."}}, "/* Match DSH's code card: 24px actions, 4px gaps, 18px trailing inset. */\n.dcr-fence {\n  --dcr-action-size: 24px;\n  --dcr-inset: 18px;\n  position: relative;\n  min-width: 0;\n  display: flow-root;\n  isolation: isolate;\n}\n.dcr-fence [data-code-block-banner] {\n  padding-inline-end: calc(var(--dcr-inset) + var(--dcr-action-size) + 4px);\n}\n.dcr-toolbar {\n  position: sticky;\n  top: 0;\n  z-index: 7;\n  box-sizing: border-box;\n  height: 42px;\n  margin-bottom: -42px;\n  padding-block: 10px 8px;\n  padding-inline-end: var(--dcr-inset);\n  display: flex;\n  align-items: center;\n  justify-content: flex-end;\n  pointer-events: none;\n  user-select: none;\n}\n.dcr-toolbar .dcr-action, .dcr-selection {\n  box-sizing: border-box;\n  display: inline-flex;\n  align-items: center;\n  justify-content: center;\n  pointer-events: auto;\n  margin: 0;\n  border: 0;\n  background: transparent;\n  cursor: pointer;\n}\n.dcr-toolbar .dcr-action {\n  width: var(--dcr-action-size);\n  height: var(--dcr-action-size);\n  padding: 0;\n  border-radius: var(--dsw-radius-sm, 8px);\n  color: var(--dsw-alias-label-secondary);\n}\n/* Keep the live region outside the busy button and out of the code selection. */\n.dcr-status {\n  position: absolute;\n  width: 1px;\n  height: 1px;\n  clip-path: inset(50%);\n  overflow: hidden;\n  white-space: nowrap;\n}\n/* The selection pill and its clipping are owned by QuoteSelection. */\n.dcr-selection-wrap {\n  display: inline-flex;\n  align-items: center;\n  min-width: 0;\n  max-width: min(280px, 60vw);\n  vertical-align: middle;\n  font: 13px/20px var(--dsw-font-family);\n}\n.dcr-selection {\n  gap: 4px;\n  flex: none;\n  padding: 5px 10px;\n  font: inherit;\n  white-space: nowrap;\n  color: var(--dsw-alias-label-primary);\n  border-radius: 0;\n}\n.dcr-action:disabled { cursor: default; }\n.dcr-action[aria-describedby] svg, .dcr-selection[aria-describedby] svg { color: var(--dsw-alias-state-error-primary); }\n.dcr-action[aria-busy='true'], .dcr-selection[aria-busy='true'] { color: var(--dsw-alias-label-tertiary); cursor: progress; }\n.dcr-action:focus-visible {\n  outline: 1px solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));\n  outline-offset: 2px;\n}\n.dcr-selection:focus-visible {\n  background: var(--dsw-alias-button-floating-hover);\n  outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));\n  outline-offset: -2px;\n}\n.dcr-error, .dcr-selection-error {\n  min-width: 0;\n  color: var(--dsw-alias-label-secondary);\n  font-size: 12px;\n  line-height: 18px;\n  overflow-wrap: anywhere;\n  user-select: none;\n}\n.dcr-error {\n  margin-bottom: 8px;\n  padding: 10px 12px;\n  background: var(--dsw-alias-bg-module-platform);\n  border-radius: var(--dsw-radius-md);\n}\n.dcr-error::before, .dcr-selection-error::before {\n  content: '';\n  display: inline-block;\n  width: 6px;\n  height: 6px;\n  margin-inline-end: 6px;\n  vertical-align: middle;\n  border-radius: 50%;\n  background: var(--dsw-alias-state-error-primary);\n}\n.dcr-selection-error { padding: 5px 16px 5px 0; white-space: normal; }\n@media (hover: hover) {\n  .dcr-action:enabled:hover { background: var(--dsw-alias-interactive-bg-hover); }\n  .dcr-selection:enabled:hover { background: var(--dsw-alias-button-floating-hover); }\n}\n.dcr-action:enabled:active, .dcr-selection:enabled:active {\n  background: var(--dsw-alias-interactive-bg-active);\n}\n@media (pointer: coarse) {\n  .dcr-selection { min-height: 44px; }\n  /* Expand into the reserved banner inset, never into the adjacent Copy button. */\n  .dcr-fence { --dcr-action-size: 40px; --dcr-inset: 10px; }\n  .dcr-toolbar { padding-block: 2px 0; }\n}\n@media (prefers-reduced-motion: no-preference) {\n  .dcr-action[aria-busy='true'] svg, .dcr-selection[aria-busy='true'] svg { animation: dcr-sending 1.5s linear infinite; }\n}\n@keyframes dcr-sending { to { transform: rotate(1turn); } }\n");
   },
 });
